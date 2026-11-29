@@ -2,6 +2,7 @@ import CID
 import Foundation
 import Multihash
 import XCTest
+import cashew
 #if canImport(SQLite3)
 import SQLite3
 #else
@@ -164,9 +165,9 @@ final class VolumeIntegrityTests: XCTestCase {
         try await connection.write {
             switch corruption {
             case .missingMembership:
-                try connection.exec("DELETE FROM volume_entries WHERE root='\(root)' AND cid='\(child)'")
+                try connection.exec("DELETE FROM volume_entries WHERE root=\(sqlKey(root)) AND cid=\(sqlKey(child))")
             case .corruptBytes:
-                try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid='\(child)'")
+                try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid=\(sqlKey(child))")
             }
         }
 
@@ -818,7 +819,7 @@ final class VolumeIntegrityTests: XCTestCase {
         )
         try await store.store(volume: firstVolume)
         try await connection.write {
-            try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid='\(shared)'")
+            try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid=\(sqlKey(shared))")
         }
 
         let corruptShared = await store.fetchDataLocal(cid: shared)

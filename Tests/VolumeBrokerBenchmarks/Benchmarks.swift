@@ -1,3 +1,4 @@
+import cashew
 import Testing
 import Foundation
 import CID
@@ -229,7 +230,8 @@ struct Benchmarks {
         let expected = try #require(volume.entries[target])
         try await store.store(volume: volume)
         try await connection.write {
-            try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid='\(corruptSibling)'")
+            let key = try #require(standardCIDDigest(corruptSibling)).map { String(format: "%02x", $0) }.joined()
+            try connection.exec("UPDATE cas_data SET data=X'00' WHERE cid=X'\(key)'")
         }
 
         try await measure("large-volume structural presence", iterations: 100) {

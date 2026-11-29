@@ -14,7 +14,7 @@ let SQLITE_TRANSIENT_SHIM = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// primitives the higher layers build on. Higher layers (CAS store, retained
 /// roots) compose this type and never open SQLite handles directly.
 final class SQLiteConnection: @unchecked Sendable {
-    private static let schemaVersion = 3
+    private static let schemaVersion = 4
 
     /// Reads run concurrently, each on a read connection it holds alone:
     /// a connection has one transaction, so two reads sharing one would
@@ -299,32 +299,34 @@ final class SQLiteConnection: @unchecked Sendable {
     /// it. A table with a payload, or with an index that would otherwise
     /// carry its whole key, keeps its rowid: rows append in order, and the
     /// random-order keys stay narrow, which writes fewer pages. Each index
-    /// serves a lookup by a column no key starts with.
+    /// serves a lookup by a column no key starts with. A `cid` or `root`
+    /// column holds a CID's key (`CIDKey`): a standard CID's 32-byte digest,
+    /// or the text of any other.
     private static let tableSchemas: [(name: String, sql: String)] = [
         ("cas_data", """
             CREATE TABLE cas_data (
-                cid TEXT PRIMARY KEY,
+                cid BLOB PRIMARY KEY,
                 data BLOB NOT NULL
             )
             """),
         ("volume_metadata", """
             CREATE TABLE volume_metadata (
-                root TEXT PRIMARY KEY,
+                root BLOB PRIMARY KEY,
                 entry_count INTEGER NOT NULL
                     CHECK (typeof(entry_count) = 'integer' AND entry_count > 0)
             ) WITHOUT ROWID
             """),
         ("volume_entries", """
             CREATE TABLE volume_entries (
-                root TEXT NOT NULL REFERENCES volume_metadata(root) ON DELETE CASCADE,
-                cid TEXT NOT NULL REFERENCES cas_data(cid),
+                root BLOB NOT NULL REFERENCES volume_metadata(root) ON DELETE CASCADE,
+                cid BLOB NOT NULL REFERENCES cas_data(cid),
                 PRIMARY KEY (root, cid)
             )
             """),
         ("retained_roots", """
             CREATE TABLE retained_roots (
                 scope TEXT NOT NULL,
-                root TEXT NOT NULL,
+                root BLOB NOT NULL,
                 PRIMARY KEY (scope, root)
             )
             """),
@@ -333,7 +335,7 @@ final class SQLiteConnection: @unchecked Sendable {
         ("counted_roots", """
             CREATE TABLE counted_roots (
                 scope TEXT NOT NULL,
-                root TEXT NOT NULL,
+                root BLOB NOT NULL,
                 count INTEGER NOT NULL
                     CHECK (typeof(count) = 'integer' AND count > 0),
                 PRIMARY KEY (scope, root)

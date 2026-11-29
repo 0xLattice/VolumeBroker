@@ -51,7 +51,7 @@ struct CountedRootIndex {
                     if count == 0 {
                         try connection.execBind("DELETE FROM counted_roots WHERE scope=?1 AND root=?2") { stmt in
                             sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-                            sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+                            CIDKey.bind(stmt, 2, root)
                         }
                         zeroed.append(root)
                     } else {
@@ -60,7 +60,7 @@ struct CountedRootIndex {
                             ON CONFLICT(scope, root) DO UPDATE SET count=excluded.count
                             """) { stmt in
                             sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-                            sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+                            CIDKey.bind(stmt, 2, root)
                             sqlite3_bind_int64(stmt, 3, Int64(count))
                         }
                     }
@@ -82,10 +82,10 @@ struct CountedRootIndex {
         try await connection.write {
             try connection.transaction {
                 let roots = try connection.withStatement(
-                    "SELECT root FROM counted_roots WHERE scope=?1 ORDER BY root"
+                    "SELECT root FROM counted_roots WHERE scope=?1"
                 ) { stmt in
-                    try textColumn(stmt: stmt, db: connection.db, scope)
-                }
+                    try textColumn(stmt: stmt, db: connection.db, scope, cids: true)
+                }.sorted()
                 for sql in ["DELETE FROM counted_roots WHERE scope=?1", "DELETE FROM counted_markers WHERE scope=?1"] {
                     try connection.execBind(sql) { stmt in
                         sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
@@ -119,15 +119,18 @@ struct CountedRootIndex {
             while true {
                 switch sqlite3_step(stmt) {
                 case SQLITE_ROW:
-                    guard sqlite3_column_type(stmt, 1) == SQLITE_TEXT,
-                          let ptr = sqlite3_column_text(stmt, 1) else {
-                        throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-                    }
                     switch sqlite3_column_type(stmt, 0) {
                     case SQLITE_NULL:
+                        guard sqlite3_column_type(stmt, 1) == SQLITE_TEXT,
+                              let ptr = sqlite3_column_text(stmt, 1) else {
+                            throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                        }
                         marker = String(cString: ptr)
                     case SQLITE_INTEGER:
-                        counts[String(cString: ptr)] = Int(sqlite3_column_int64(stmt, 0))
+                        guard let root = CIDKey.column(stmt, 1) else {
+                            throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                        }
+                        counts[root] = Int(sqlite3_column_int64(stmt, 0))
                     default:
                         throw BrokerError.sqlFailed("read counted root")
                     }
@@ -173,7 +176,7 @@ struct CountedRootIndex {
         let db = connection.db
         return try connection.withStatement("SELECT count FROM counted_roots WHERE scope=?1 AND root=?2") { stmt in
             sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-            sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 2, root)
             switch sqlite3_step(stmt) {
             case SQLITE_ROW: return Int(sqlite3_column_int64(stmt, 0))
             case SQLITE_DONE: return 0
@@ -193,8 +196,9 @@ struct CountedRootIndex {
         return try textColumn(stmt: stmt, db: db, value)
     }
 
-    /// The first column of every row `stmt` yields with `?1` bound to `value`.
-    private func textColumn(stmt: OpaquePointer, db: OpaquePointer, _ value: String) throws -> [String] {
+    /// The first column of every row `stmt` yields with `?1` bound to `value`:
+    /// text, or CIDs (`CIDKey`) when `cids`.
+    private func textColumn(stmt: OpaquePointer, db: OpaquePointer, _ value: String, cids: Bool = false) throws -> [String] {
         guard sqlite3_bind_text(stmt, 1, value, -1, SQLITE_TRANSIENT_SHIM) == SQLITE_OK else {
             throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
@@ -202,6 +206,13 @@ struct CountedRootIndex {
         while true {
             switch sqlite3_step(stmt) {
             case SQLITE_ROW:
+                if cids {
+                    guard let cid = CIDKey.column(stmt, 0) else {
+                        throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                    }
+                    result.append(cid)
+                    continue
+                }
                 guard sqlite3_column_type(stmt, 0) == SQLITE_TEXT,
                       let ptr = sqlite3_column_text(stmt, 0) else {
                     throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))

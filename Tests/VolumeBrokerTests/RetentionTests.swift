@@ -404,7 +404,7 @@ struct RetentionTests {
 
         let connection = try SQLiteConnection(path: path)
         try await connection.write {
-            try connection.exec("DELETE FROM volume_entries WHERE root='\(incomplete)' AND cid='\(Self.cid("member"))'")
+            try connection.exec("DELETE FROM volume_entries WHERE root=\(sqlKey(incomplete)) AND cid=\(sqlKey(Self.cid("member")))")
         }
         #expect(await broker.hasVolume(root: incomplete) == false)
 

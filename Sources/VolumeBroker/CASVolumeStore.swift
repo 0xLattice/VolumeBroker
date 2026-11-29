@@ -58,7 +58,7 @@ struct CASVolumeStore: VolumeStorer {
     }
 
     private static func isCompleteVolume(root: String, stmt: OpaquePointer, db: OpaquePointer) throws -> Bool {
-        sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
+        CIDKey.bind(stmt, 1, root)
         let result = sqlite3_step(stmt)
         if result == SQLITE_ROW { return true }
         if result == SQLITE_DONE { return false }
@@ -89,7 +89,7 @@ struct CASVolumeStore: VolumeStorer {
               let stmt else {
             throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
-        sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
+        CIDKey.bind(stmt, 1, root)
 
         var entries: [String: Data] = [:]
         while true {
@@ -98,10 +98,9 @@ struct CASVolumeStore: VolumeStorer {
             guard result == SQLITE_ROW else {
                 throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
             }
-            guard let cidPtr = sqlite3_column_text(stmt, 0) else {
+            guard let cid = CIDKey.column(stmt, 0) else {
                 throw BrokerError.sqlFailed("read Volume member CID")
             }
-            let cid = String(cString: cidPtr)
             guard sqlite3_column_type(stmt, 1) != SQLITE_NULL else { return nil }
             let length = Int(sqlite3_column_bytes(stmt, 1))
             if length == 0 {
@@ -159,7 +158,7 @@ struct CASVolumeStore: VolumeStorer {
             try connection.withStatement(on: db, servableDataSQL) { stmt in
                 for cid in cids {
                     defer { sqlite3_reset(stmt) }
-                    sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+                    CIDKey.bind(stmt, 1, cid)
                     let result = sqlite3_step(stmt)
                     if result == SQLITE_DONE { continue }
                     guard result == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
@@ -262,7 +261,7 @@ struct CASVolumeStore: VolumeStorer {
         let existingEntryCount: Int? = try connection.withStatement(
             "SELECT entry_count FROM volume_metadata WHERE root = ?1"
         ) { metadataStmt in
-            sqlite3_bind_text(metadataStmt, 1, volume.root, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(metadataStmt, 1, volume.root)
             let metadataResult = sqlite3_step(metadataStmt)
             if metadataResult == SQLITE_ROW {
                 guard sqlite3_column_type(metadataStmt, 0) == SQLITE_INTEGER else {
@@ -279,15 +278,15 @@ struct CASVolumeStore: VolumeStorer {
         let existingMembers: Set<String> = try connection.withStatement(
             "SELECT cid FROM volume_entries WHERE root = ?1"
         ) { membersStmt in
-            sqlite3_bind_text(membersStmt, 1, volume.root, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(membersStmt, 1, volume.root)
             var existingMembers = Set<String>()
             while true {
                 let result = sqlite3_step(membersStmt)
                 if result == SQLITE_DONE { break }
-                guard result == SQLITE_ROW, let cid = sqlite3_column_text(membersStmt, 0) else {
+                guard result == SQLITE_ROW, let cid = CIDKey.column(membersStmt, 0) else {
                     throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
                 }
-                existingMembers.insert(String(cString: cid))
+                existingMembers.insert(cid)
             }
             return existingMembers
         }
@@ -307,7 +306,7 @@ struct CASVolumeStore: VolumeStorer {
         let db = connection.db
         // Nil when no row holds `cid`.
         let existing: Data? = try connection.withStatement("SELECT data FROM cas_data WHERE cid = ?1") { stmt in
-            sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, cid)
 
             let result = sqlite3_step(stmt)
             if result == SQLITE_DONE { return nil }
@@ -338,7 +337,7 @@ struct CASVolumeStore: VolumeStorer {
         try connection.execBind(
             "INSERT OR IGNORE INTO volume_metadata(root, entry_count) VALUES(?1, ?2)"
         ) { stmt in
-            sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, root)
             sqlite3_bind_int64(stmt, 2, Int64(entryCount))
         }
     }
@@ -351,7 +350,7 @@ struct CASVolumeStore: VolumeStorer {
             WHERE cas_data.data != excluded.data
             """
         ) { stmt in
-            sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, cid)
             if data.isEmpty {
                 sqlite3_bind_zeroblob(stmt, 2, 0)
             } else {
@@ -366,8 +365,8 @@ struct CASVolumeStore: VolumeStorer {
         try connection.execBind(
             "INSERT OR IGNORE INTO volume_entries(root, cid) VALUES(?1, ?2)"
         ) { stmt in
-            sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
-            sqlite3_bind_text(stmt, 2, cid, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, root)
+            CIDKey.bind(stmt, 2, cid)
         }
     }
 
@@ -382,7 +381,7 @@ struct CASVolumeStore: VolumeStorer {
             LIMIT 1
             """
         try connection.withStatement(sql) { stmt in
-            sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, root)
             sqlite3_bind_int64(stmt, 2, Int64(entryCount))
             let result = sqlite3_step(stmt)
             if result == SQLITE_ROW { return }
