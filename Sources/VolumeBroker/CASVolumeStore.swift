@@ -153,22 +153,26 @@ struct CASVolumeStore: VolumeStorer {
     ) throws -> [String: Data] {
         var found: [String: Data] = [:]
         found.reserveCapacity(cids.count)
-        try connection.withStatement(on: db, servableDataSQL) { stmt in
-            for cid in cids {
-                defer { sqlite3_reset(stmt) }
-                sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
-                let result = sqlite3_step(stmt)
-                if result == SQLITE_DONE { continue }
-                guard result == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
-                    throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-                }
-                let length = Int(sqlite3_column_bytes(stmt, 0))
-                if length == 0 {
-                    found[cid] = Data()
-                } else if let bytes = sqlite3_column_blob(stmt, 0) {
-                    found[cid] = Data(bytes: bytes, count: length)
-                } else {
-                    throw BrokerError.sqlFailed("read CAS content")
+        // One snapshot for the whole read, as one query was: every CID is
+        // answered from the same committed state.
+        try connection.readTransaction(on: db) {
+            try connection.withStatement(on: db, servableDataSQL) { stmt in
+                for cid in cids {
+                    defer { sqlite3_reset(stmt) }
+                    sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+                    let result = sqlite3_step(stmt)
+                    if result == SQLITE_DONE { continue }
+                    guard result == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
+                        throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                    }
+                    let length = Int(sqlite3_column_bytes(stmt, 0))
+                    if length == 0 {
+                        found[cid] = Data()
+                    } else if let bytes = sqlite3_column_blob(stmt, 0) {
+                        found[cid] = Data(bytes: bytes, count: length)
+                    } else {
+                        throw BrokerError.sqlFailed("read CAS content")
+                    }
                 }
             }
         }

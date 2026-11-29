@@ -185,6 +185,18 @@ final class SQLiteConnection: @unchecked Sendable {
         try statements.with(sql, body)
     }
 
+    /// Runs `body` in one read transaction on `reader`, from inside the read
+    /// holding it: one snapshot for every statement `body` runs.
+    func readTransaction<T>(on reader: OpaquePointer, _ body: () throws -> T) throws -> T {
+        try withStatement(on: reader, "BEGIN") { statement in
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(reader)))
+            }
+        }
+        defer { try? withStatement(on: reader, "COMMIT") { _ = sqlite3_step($0) } }
+        return try body()
+    }
+
     /// Runs `body` with read connection `reader`'s prepared statement for
     /// `sql`, from inside the read holding `reader`.
     func withStatement<T>(on reader: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
