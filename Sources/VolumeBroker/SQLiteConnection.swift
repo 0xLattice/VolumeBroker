@@ -32,6 +32,8 @@ final class SQLiteConnection: @unchecked Sendable {
     /// little.
     static let readerCount = 4
     let readers: [OpaquePointer]
+    /// Each reader's prepared statements, used only by the read holding it.
+    private let readerStatements: [OpaquePointer: PreparedStatements]
     /// The readers not held by a read, and one permit per reader.
     private var freeReaders: [OpaquePointer]
     private let freeReadersLock = NSLock()
@@ -57,6 +59,7 @@ final class SQLiteConnection: @unchecked Sendable {
             throw error
         }
         self.db = handle
+        self.statements = PreparedStatements(handle)
 
         // Reads have a connection of their own, so that in WAL mode a read is
         // a snapshot of committed state and never waits on a writer. A
@@ -84,6 +87,7 @@ final class SQLiteConnection: @unchecked Sendable {
                 try Self.execRaw(db: reader, "PRAGMA cache_size=-\(16384 / Self.readerCount)")
             }
             self.readers = opened
+            self.readerStatements = Dictionary(uniqueKeysWithValues: opened.map { ($0, PreparedStatements($0)) })
             self.freeReaders = opened
         } catch {
             for reader in opened { sqlite3_close(reader) }
@@ -94,8 +98,11 @@ final class SQLiteConnection: @unchecked Sendable {
 
     deinit {
         // A connection with a statement left unfinalized does not close.
-        for statement in statements.values { sqlite3_finalize(statement) }
-        for reader in readers { sqlite3_close(reader) }
+        statements.finalize()
+        for reader in readers {
+            readerStatements[reader]?.finalize()
+            sqlite3_close(reader)
+        }
         sqlite3_close(db)
     }
 
@@ -167,40 +174,24 @@ final class SQLiteConnection: @unchecked Sendable {
         }
     }
 
-    /// The write connection's prepared statements, by their SQL. Used only
-    /// where the write connection is: on the write queue, or in `init`'s
-    /// callers before the connection is shared. The SQL is a fixed string,
-    /// so the cache holds one statement per call site.
-    private var statements: [String: OpaquePointer] = [:]
+    /// The write connection's prepared statements. Used only where the
+    /// write connection is: on the write queue, or in `init`'s callers
+    /// before the connection is shared.
+    private let statements: PreparedStatements
 
     /// Runs `body` with the write connection's prepared statement for
-    /// `sql`, prepared once and reused. The statement is reset and its
-    /// bindings cleared when `body` returns, so it holds no read and no
-    /// bound bytes between uses. A statement is out of the cache while in
-    /// use: a nested use of the same SQL prepares its own.
+    /// `sql` (`PreparedStatements.with`).
     func withStatement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
-        let stmt: OpaquePointer
-        if let cached = statements.removeValue(forKey: sql) {
-            stmt = cached
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_PERSISTENT), &prepared, nil) == SQLITE_OK,
-                  let prepared else {
-                sqlite3_finalize(prepared)
-                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            stmt = prepared
+        try statements.with(sql, body)
+    }
+
+    /// Runs `body` with read connection `reader`'s prepared statement for
+    /// `sql`, from inside the read holding `reader`.
+    func withStatement<T>(on reader: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        guard let statements = readerStatements[reader] else {
+            preconditionFailure("not one of this connection's readers")
         }
-        defer {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            if statements[sql] == nil {
-                statements[sql] = stmt
-            } else {
-                sqlite3_finalize(stmt)
-            }
-        }
-        return try body(stmt)
+        return try statements.with(sql, body)
     }
 
     /// Bind and step a single write statement to completion.
@@ -497,5 +488,53 @@ final class SQLiteConnection: @unchecked Sendable {
     private static func createTables(db: OpaquePointer) throws {
         for table in tableSchemas { try execRaw(db: db, table.sql) }
         for index in indexSchemas { try execRaw(db: db, index.sql) }
+    }
+}
+
+/// One connection's prepared statements, by their SQL: each prepared once
+/// and reused, as SQLite advises for a statement run many times. Every
+/// SQL string is a fixed one, so it holds one statement per call site.
+/// Used by one thread at a time, the one holding its connection.
+final class PreparedStatements: @unchecked Sendable {
+    private let db: OpaquePointer
+    private var statements: [String: OpaquePointer] = [:]
+
+    init(_ db: OpaquePointer) {
+        self.db = db
+    }
+
+    /// Runs `body` with the statement for `sql`. The statement is reset and
+    /// its bindings cleared when `body` returns, so it holds no read and no
+    /// bound bytes between uses. A statement is out of the cache while in
+    /// use: a nested use of the same SQL prepares its own.
+    func with<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        let stmt: OpaquePointer
+        if let cached = statements.removeValue(forKey: sql) {
+            stmt = cached
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_PERSISTENT), &prepared, nil) == SQLITE_OK,
+                  let prepared else {
+                sqlite3_finalize(prepared)
+                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            stmt = prepared
+        }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            if statements[sql] == nil {
+                statements[sql] = stmt
+            } else {
+                sqlite3_finalize(stmt)
+            }
+        }
+        return try body(stmt)
+    }
+
+    /// Finalize every statement: a connection with one left does not close.
+    func finalize() {
+        for statement in statements.values { sqlite3_finalize(statement) }
+        statements = [:]
     }
 }

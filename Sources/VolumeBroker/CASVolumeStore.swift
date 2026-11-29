@@ -8,7 +8,6 @@ import VolumeBrokerSQLite
 
 /// Content-addressed storage for complete published Volumes.
 struct CASVolumeStore: VolumeStorer {
-    private static let maximumReadParameters = 500
     let connection: SQLiteConnection
 
     /// Every durable read uses this predicate. Foreign keys guarantee each
@@ -122,61 +121,52 @@ struct CASVolumeStore: VolumeStorer {
         await fetchDataLocal(cids: [cid])[cid]
     }
 
-    /// A batched point read preserves the same serve gate as scalar reads
-    /// while using bounded SQLite parameter sets.
+    /// A batched point read, with the same serve gate as a single one.
     func fetchDataLocal(cids: Set<String>) async -> [String: Data] {
         guard !cids.isEmpty else { return [:] }
         let loaded: [String: Data]? = await connection.read { readDb in
-            try? Self.loadServableData(cids: cids, db: readDb)
+            try? Self.loadServableData(cids: cids, db: readDb, connection: connection)
         }
         return loaded ?? [:]
     }
 
+    /// Each of `cids` readable through a complete owning Volume, with one
+    /// statement per read connection, prepared once: a read of a few CIDs,
+    /// the usual one, spends no time parsing SQL.
+    private static let servableDataSQL = """
+        SELECT cd.data
+        FROM cas_data cd
+        WHERE cd.cid = ?1
+          AND EXISTS (
+              SELECT 1
+              FROM volume_entries owner
+              JOIN volume_metadata vm ON vm.root = owner.root
+              WHERE owner.cid = cd.cid
+                AND \(completeVolumePredicate)
+          )
+        """
+
     private static func loadServableData(
         cids: Set<String>,
-        db: OpaquePointer
+        db: OpaquePointer,
+        connection: SQLiteConnection
     ) throws -> [String: Data] {
         var found: [String: Data] = [:]
         found.reserveCapacity(cids.count)
-        let ordered = Array(cids)
-        for start in stride(from: 0, to: ordered.count, by: maximumReadParameters) {
-            let chunk = ordered[start..<min(start + maximumReadParameters, ordered.count)]
-            var stmt: OpaquePointer?
-            defer { sqlite3_finalize(stmt) }
-            let placeholders = (1...chunk.count).map { "?\($0)" }.joined(separator: ",")
-            let sql = """
-                SELECT cd.cid, cd.data
-                FROM cas_data cd
-                WHERE cd.cid IN (\(placeholders))
-                  AND EXISTS (
-                      SELECT 1
-                      FROM volume_entries owner
-                      JOIN volume_metadata vm ON vm.root = owner.root
-                      WHERE owner.cid = cd.cid
-                        AND \(Self.completeVolumePredicate)
-                  )
-                """
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-                  let stmt else {
-                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            for (offset, cid) in chunk.enumerated() {
-                sqlite3_bind_text(stmt, Int32(offset + 1), cid, -1, SQLITE_TRANSIENT_SHIM)
-            }
-            while true {
+        try connection.withStatement(on: db, servableDataSQL) { stmt in
+            for cid in cids {
+                defer { sqlite3_reset(stmt) }
+                sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
                 let result = sqlite3_step(stmt)
-                if result == SQLITE_DONE { break }
-                guard result == SQLITE_ROW,
-                      let cid = sqlite3_column_text(stmt, 0),
-                      sqlite3_column_type(stmt, 1) != SQLITE_NULL else {
+                if result == SQLITE_DONE { continue }
+                guard result == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
                     throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
                 }
-                let key = String(cString: cid)
-                let length = Int(sqlite3_column_bytes(stmt, 1))
+                let length = Int(sqlite3_column_bytes(stmt, 0))
                 if length == 0 {
-                    found[key] = Data()
-                } else if let bytes = sqlite3_column_blob(stmt, 1) {
-                    found[key] = Data(bytes: bytes, count: length)
+                    found[cid] = Data()
+                } else if let bytes = sqlite3_column_blob(stmt, 0) {
+                    found[cid] = Data(bytes: bytes, count: length)
                 } else {
                     throw BrokerError.sqlFailed("read CAS content")
                 }
