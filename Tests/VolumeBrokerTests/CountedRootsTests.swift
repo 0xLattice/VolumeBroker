@@ -477,7 +477,7 @@ struct CountedRootsTests {
             try Self.execute(db, "DROP TABLE counted_markers")
             try Self.execute(db, sql)
         }
-        #expect(throws: BrokerError.invalidSchema(version: 3)) {
+        #expect(throws: BrokerError.invalidSchema(version: 4)) {
             _ = try DiskBroker(path: path)
         }
     }
@@ -489,7 +489,7 @@ struct CountedRootsTests {
             try Self.execute(db, "DROP TABLE counted_markers")
             try Self.execute(db, "CREATE TABLE counted_markers (scope TEXT PRIMARY KEY, marker TEXT)")
         }
-        #expect(throws: BrokerError.invalidSchema(version: 3)) {
+        #expect(throws: BrokerError.invalidSchema(version: 4)) {
             _ = try DiskBroker(path: path)
         }
     }

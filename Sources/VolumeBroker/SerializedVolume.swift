@@ -68,6 +68,12 @@ extension SerializedVolume {
     /// Validate one self-authenticating CAS entry without constructing or
     /// traversing a whole Volume.
     static func validate(cid rawCID: String, data: Data) throws {
+        // The standard CID, spelled canonically, names its digest: compare
+        // it without parsing. Any other text takes the general check.
+        if let matches = standardCIDMatches(data, rawCID) {
+            guard matches else { throw SerializedVolumeError.contentAddressMismatch(rawCID) }
+            return
+        }
         let expected = try parsedCID(rawCID)
         let canonical: CID
         do {

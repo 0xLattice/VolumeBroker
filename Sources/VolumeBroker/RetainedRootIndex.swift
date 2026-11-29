@@ -23,7 +23,7 @@ struct RetainedRootIndex {
     func sweep() async throws -> Int {
         try await connection.write {
             try connection.transaction {
-                try reclaim(roots: textColumn("""
+                try reclaim(roots: cidColumn("""
                     SELECT root FROM volume_metadata
                     WHERE root NOT IN (SELECT root FROM retained_roots)
                       AND root NOT IN (SELECT root FROM counted_roots)
@@ -48,7 +48,7 @@ struct RetainedRootIndex {
                 for root in canonicalRoots {
                     try connection.execBind("INSERT INTO retained_roots(scope, root) VALUES(?1, ?2)") { stmt in
                         sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-                        sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+                        CIDKey.bind(stmt, 2, root)
                     }
                 }
             }
@@ -79,7 +79,7 @@ struct RetainedRootIndex {
                 try validateStoredVolume(root: root)
                 try connection.execBind("INSERT OR IGNORE INTO retained_roots(scope, root) VALUES(?1, ?2)") { stmt in
                     sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-                    sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+                    CIDKey.bind(stmt, 2, root)
                 }
             }
         }
@@ -98,7 +98,7 @@ struct RetainedRootIndex {
                 for root in canonicalRoots {
                     try connection.execBind("DELETE FROM retained_roots WHERE scope=?1 AND root=?2") { stmt in
                         sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
-                        sqlite3_bind_text(stmt, 2, root, -1, SQLITE_TRANSIENT_SHIM)
+                        CIDKey.bind(stmt, 2, root)
                     }
                 }
                 return try reclaim(roots: canonicalRoots)
@@ -120,7 +120,9 @@ struct RetainedRootIndex {
             try connection.transaction {
                 var released = Set<String>()
                 for scope in scopes {
-                    released.formUnion(try textColumn("SELECT root FROM retained_roots WHERE scope=?1", scope))
+                    released.formUnion(try cidColumn("SELECT root FROM retained_roots WHERE scope=?1") {
+                        sqlite3_bind_text($0, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
+                    })
                     try connection.execBind("DELETE FROM retained_roots WHERE scope=?1") { stmt in
                         sqlite3_bind_text(stmt, 1, scope, -1, SQLITE_TRANSIENT_SHIM)
                     }
@@ -137,14 +139,14 @@ struct RetainedRootIndex {
     func reclaim(roots: [String]) throws -> Int {
         var removed = 0
         for root in roots {
-            let members = try textColumn("SELECT cid FROM volume_entries WHERE root=?1", root)
+            let members = try cidColumn("SELECT cid FROM volume_entries WHERE root=?1") { CIDKey.bind($0, 1, root) }
             try connection.execBind("""
                 DELETE FROM volume_metadata
                 WHERE root=?1
                   AND NOT EXISTS (SELECT 1 FROM retained_roots WHERE root=?1)
                   AND NOT EXISTS (SELECT 1 FROM counted_roots WHERE root=?1)
                 """) { stmt in
-                sqlite3_bind_text(stmt, 1, root, -1, SQLITE_TRANSIENT_SHIM)
+                CIDKey.bind(stmt, 1, root)
             }
             guard sqlite3_changes(connection.db) > 0 else { continue }
             removed += 1
@@ -153,29 +155,29 @@ struct RetainedRootIndex {
                     DELETE FROM cas_data
                     WHERE cid=?1 AND NOT EXISTS (SELECT 1 FROM volume_entries WHERE cid=?1)
                     """) { stmt in
-                    sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+                    CIDKey.bind(stmt, 1, cid)
                 }
             }
         }
         return removed
     }
 
-    /// On the write connection, inside the caller's transaction.
-    private func textColumn(_ sql: String, _ values: String...) throws -> [String] {
+    /// The CID in the first column of every row `sql` yields, its
+    /// parameters bound by `bind`. On the write connection, inside the
+    /// caller's transaction.
+    private func cidColumn(_ sql: String, _ bind: (OpaquePointer) -> Int32 = { _ in SQLITE_OK }) throws -> [String] {
         try connection.withStatement(sql) { stmt in
-            guard values.indices.allSatisfy({
-                sqlite3_bind_text(stmt, Int32($0 + 1), values[$0], -1, SQLITE_TRANSIENT_SHIM) == SQLITE_OK
-            }) else {
+            guard bind(stmt) == SQLITE_OK else {
                 throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(connection.db)))
             }
             var result: [String] = []
             while true {
                 switch sqlite3_step(stmt) {
                 case SQLITE_ROW:
-                    guard let ptr = sqlite3_column_text(stmt, 0) else {
+                    guard let cid = CIDKey.column(stmt, 0) else {
                         throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(connection.db)))
                     }
-                    result.append(String(cString: ptr))
+                    result.append(cid)
                 case SQLITE_DONE:
                     return result
                 default:
@@ -234,7 +236,7 @@ struct RetainedRootIndex {
         return try await connection.read { readDb in
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
-            let sql = "SELECT root FROM retained_roots WHERE scope=?1 ORDER BY root"
+            let sql = "SELECT root FROM retained_roots WHERE scope=?1"
             guard sqlite3_prepare_v2(readDb, sql, -1, &stmt, nil) == SQLITE_OK,
                   let stmt else {
                 throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(readDb)))
@@ -246,13 +248,13 @@ struct RetainedRootIndex {
             while true {
                 switch sqlite3_step(stmt) {
                 case SQLITE_ROW:
-                    guard sqlite3_column_type(stmt, 0) == SQLITE_TEXT,
-                          let ptr = sqlite3_column_text(stmt, 0) else {
+                    guard let root = CIDKey.column(stmt, 0) else {
                         throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(readDb)))
                     }
-                    result.append(String(cString: ptr))
+                    result.append(root)
                 case SQLITE_DONE:
-                    return result
+                    // In the order of their text: keys order digests apart.
+                    return result.sorted()
                 default:
                     throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(readDb)))
                 }

@@ -14,7 +14,7 @@ let SQLITE_TRANSIENT_SHIM = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// primitives the higher layers build on. Higher layers (CAS store, retained
 /// roots) compose this type and never open SQLite handles directly.
 final class SQLiteConnection: @unchecked Sendable {
-    private static let schemaVersion = 3
+    private static let schemaVersion = 4
 
     /// Reads run concurrently, each on a read connection it holds alone:
     /// a connection has one transaction, so two reads sharing one would
@@ -32,6 +32,8 @@ final class SQLiteConnection: @unchecked Sendable {
     /// little.
     static let readerCount = 4
     let readers: [OpaquePointer]
+    /// Each reader's prepared statements, used only by the read holding it.
+    private let readerStatements: [OpaquePointer: PreparedStatements]
     /// The readers not held by a read, and one permit per reader.
     private var freeReaders: [OpaquePointer]
     private let freeReadersLock = NSLock()
@@ -57,6 +59,7 @@ final class SQLiteConnection: @unchecked Sendable {
             throw error
         }
         self.db = handle
+        self.statements = PreparedStatements(handle)
 
         // Reads have a connection of their own, so that in WAL mode a read is
         // a snapshot of committed state and never waits on a writer. A
@@ -84,6 +87,7 @@ final class SQLiteConnection: @unchecked Sendable {
                 try Self.execRaw(db: reader, "PRAGMA cache_size=-\(16384 / Self.readerCount)")
             }
             self.readers = opened
+            self.readerStatements = Dictionary(uniqueKeysWithValues: opened.map { ($0, PreparedStatements($0)) })
             self.freeReaders = opened
         } catch {
             for reader in opened { sqlite3_close(reader) }
@@ -94,8 +98,11 @@ final class SQLiteConnection: @unchecked Sendable {
 
     deinit {
         // A connection with a statement left unfinalized does not close.
-        for statement in statements.values { sqlite3_finalize(statement) }
-        for reader in readers { sqlite3_close(reader) }
+        statements.finalize()
+        for reader in readers {
+            readerStatements[reader]?.finalize()
+            sqlite3_close(reader)
+        }
         sqlite3_close(db)
     }
 
@@ -167,40 +174,36 @@ final class SQLiteConnection: @unchecked Sendable {
         }
     }
 
-    /// The write connection's prepared statements, by their SQL. Used only
-    /// where the write connection is: on the write queue, or in `init`'s
-    /// callers before the connection is shared. The SQL is a fixed string,
-    /// so the cache holds one statement per call site.
-    private var statements: [String: OpaquePointer] = [:]
+    /// The write connection's prepared statements. Used only where the
+    /// write connection is: on the write queue, or in `init`'s callers
+    /// before the connection is shared.
+    private let statements: PreparedStatements
 
     /// Runs `body` with the write connection's prepared statement for
-    /// `sql`, prepared once and reused. The statement is reset and its
-    /// bindings cleared when `body` returns, so it holds no read and no
-    /// bound bytes between uses. A statement is out of the cache while in
-    /// use: a nested use of the same SQL prepares its own.
+    /// `sql` (`PreparedStatements.with`).
     func withStatement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
-        let stmt: OpaquePointer
-        if let cached = statements.removeValue(forKey: sql) {
-            stmt = cached
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_PERSISTENT), &prepared, nil) == SQLITE_OK,
-                  let prepared else {
-                sqlite3_finalize(prepared)
-                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            stmt = prepared
-        }
-        defer {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            if statements[sql] == nil {
-                statements[sql] = stmt
-            } else {
-                sqlite3_finalize(stmt)
+        try statements.with(sql, body)
+    }
+
+    /// Runs `body` in one read transaction on `reader`, from inside the read
+    /// holding it: one snapshot for every statement `body` runs.
+    func readTransaction<T>(on reader: OpaquePointer, _ body: () throws -> T) throws -> T {
+        try withStatement(on: reader, "BEGIN") { statement in
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(reader)))
             }
         }
-        return try body(stmt)
+        defer { try? withStatement(on: reader, "COMMIT") { _ = sqlite3_step($0) } }
+        return try body()
+    }
+
+    /// Runs `body` with read connection `reader`'s prepared statement for
+    /// `sql`, from inside the read holding `reader`.
+    func withStatement<T>(on reader: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        guard let statements = readerStatements[reader] else {
+            preconditionFailure("not one of this connection's readers")
+        }
+        return try statements.with(sql, body)
     }
 
     /// Bind and step a single write statement to completion.
@@ -296,32 +299,34 @@ final class SQLiteConnection: @unchecked Sendable {
     /// it. A table with a payload, or with an index that would otherwise
     /// carry its whole key, keeps its rowid: rows append in order, and the
     /// random-order keys stay narrow, which writes fewer pages. Each index
-    /// serves a lookup by a column no key starts with.
+    /// serves a lookup by a column no key starts with. A `cid` or `root`
+    /// column holds a CID's key (`CIDKey`): a standard CID's 32-byte digest,
+    /// or the text of any other.
     private static let tableSchemas: [(name: String, sql: String)] = [
         ("cas_data", """
             CREATE TABLE cas_data (
-                cid TEXT PRIMARY KEY,
+                cid BLOB PRIMARY KEY,
                 data BLOB NOT NULL
             )
             """),
         ("volume_metadata", """
             CREATE TABLE volume_metadata (
-                root TEXT PRIMARY KEY,
+                root BLOB PRIMARY KEY,
                 entry_count INTEGER NOT NULL
                     CHECK (typeof(entry_count) = 'integer' AND entry_count > 0)
             ) WITHOUT ROWID
             """),
         ("volume_entries", """
             CREATE TABLE volume_entries (
-                root TEXT NOT NULL REFERENCES volume_metadata(root) ON DELETE CASCADE,
-                cid TEXT NOT NULL REFERENCES cas_data(cid),
+                root BLOB NOT NULL REFERENCES volume_metadata(root) ON DELETE CASCADE,
+                cid BLOB NOT NULL REFERENCES cas_data(cid),
                 PRIMARY KEY (root, cid)
             )
             """),
         ("retained_roots", """
             CREATE TABLE retained_roots (
                 scope TEXT NOT NULL,
-                root TEXT NOT NULL,
+                root BLOB NOT NULL,
                 PRIMARY KEY (scope, root)
             )
             """),
@@ -330,7 +335,7 @@ final class SQLiteConnection: @unchecked Sendable {
         ("counted_roots", """
             CREATE TABLE counted_roots (
                 scope TEXT NOT NULL,
-                root TEXT NOT NULL,
+                root BLOB NOT NULL,
                 count INTEGER NOT NULL
                     CHECK (typeof(count) = 'integer' AND count > 0),
                 PRIMARY KEY (scope, root)
@@ -497,5 +502,53 @@ final class SQLiteConnection: @unchecked Sendable {
     private static func createTables(db: OpaquePointer) throws {
         for table in tableSchemas { try execRaw(db: db, table.sql) }
         for index in indexSchemas { try execRaw(db: db, index.sql) }
+    }
+}
+
+/// One connection's prepared statements, by their SQL: each prepared once
+/// and reused, as SQLite advises for a statement run many times. Every
+/// SQL string is a fixed one, so it holds one statement per call site.
+/// Used by one thread at a time, the one holding its connection.
+final class PreparedStatements: @unchecked Sendable {
+    private let db: OpaquePointer
+    private var statements: [String: OpaquePointer] = [:]
+
+    init(_ db: OpaquePointer) {
+        self.db = db
+    }
+
+    /// Runs `body` with the statement for `sql`. The statement is reset and
+    /// its bindings cleared when `body` returns, so it holds no read and no
+    /// bound bytes between uses. A statement is out of the cache while in
+    /// use: a nested use of the same SQL prepares its own.
+    func with<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        let stmt: OpaquePointer
+        if let cached = statements.removeValue(forKey: sql) {
+            stmt = cached
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_PERSISTENT), &prepared, nil) == SQLITE_OK,
+                  let prepared else {
+                sqlite3_finalize(prepared)
+                throw BrokerError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            stmt = prepared
+        }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            if statements[sql] == nil {
+                statements[sql] = stmt
+            } else {
+                sqlite3_finalize(stmt)
+            }
+        }
+        return try body(stmt)
+    }
+
+    /// Finalize every statement: a connection with one left does not close.
+    func finalize() {
+        for statement in statements.values { sqlite3_finalize(statement) }
+        statements = [:]
     }
 }

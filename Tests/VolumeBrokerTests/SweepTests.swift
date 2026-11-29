@@ -92,7 +92,7 @@ struct SweepTests {
         try await h.store.store(volume: volume("lost"))
         try await h.retained.advanceRetainedRoots(scope: "canonical", roots: [root])
         try await h.connection.write {
-            try h.connection.exec("DELETE FROM volume_metadata WHERE root='\(root)'")
+            try h.connection.exec("DELETE FROM volume_metadata WHERE root=\(sqlKey(root))")
         }
 
         #expect(await h.store.hasVolume(root: root) == false)
@@ -108,14 +108,14 @@ struct SweepTests {
 
         let forbidden = [
             // A member without a CAS row.
-            "INSERT INTO volume_entries(root, cid) VALUES('\(root)', 'no-content')",
+            "INSERT INTO volume_entries(root, cid) VALUES(\(sqlKey(root)), 'no-content')",
             // A member of a Volume with no metadata.
-            "INSERT INTO volume_entries(root, cid) VALUES('no-metadata', '\(root)')",
+            "INSERT INTO volume_entries(root, cid) VALUES('no-metadata', \(sqlKey(root)))",
             // Removing content a Volume still owns.
-            "DELETE FROM cas_data WHERE cid='\(root)'",
+            "DELETE FROM cas_data WHERE cid=\(sqlKey(root))",
             // A non-integer or nonpositive declared count.
-            "UPDATE volume_metadata SET entry_count=CAST(1.5 AS REAL) WHERE root='\(root)'",
-            "UPDATE volume_metadata SET entry_count=0 WHERE root='\(root)'",
+            "UPDATE volume_metadata SET entry_count=CAST(1.5 AS REAL) WHERE root=\(sqlKey(root))",
+            "UPDATE volume_metadata SET entry_count=0 WHERE root=\(sqlKey(root))",
         ]
         for sql in forbidden {
             await #expect(throws: BrokerError.self, "\(sql)") {
@@ -138,7 +138,7 @@ struct SweepTests {
         try await h.store.storeVolumesLocal([top, mid])
         try await h.retained.advanceRetainedRoots(scope: "s", roots: [top.root, mid.root])
         try await h.connection.write {
-            try h.connection.exec("UPDATE cas_data SET data=X'00' WHERE cid='\(cid("top-leaf"))'")
+            try h.connection.exec("UPDATE cas_data SET data=X'00' WHERE cid=\(sqlKey(cid("top-leaf")))")
         }
         #expect(await h.store.fetchDataLocal(cid: cid("top-leaf")) == Data([0]))
 
@@ -340,7 +340,7 @@ struct SweepTests {
                 &stmt,
                 nil
             ) == SQLITE_OK, let stmt else { return -1 }
-            sqlite3_bind_text(stmt, 1, cid, -1, SQLITE_TRANSIENT_SHIM)
+            CIDKey.bind(stmt, 1, cid)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
             return Int(sqlite3_column_int64(stmt, 0))
         }

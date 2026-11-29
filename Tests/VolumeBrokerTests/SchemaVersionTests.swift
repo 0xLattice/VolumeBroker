@@ -69,7 +69,7 @@ struct SchemaVersionTests {
         return try CID(version: .v1, codec: .dag_cbor, multihash: multihash).toBaseEncodedString
     }
 
-    @Test func freshDatabaseInitializesV3AndReopens() async throws {
+    @Test func freshDatabaseInitializesV4AndReopens() async throws {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         let data = Data("root".utf8)
@@ -81,7 +81,7 @@ struct SchemaVersionTests {
 
         try withDatabase(at: location.path) { db in
             let version = try scalar(db, "PRAGMA user_version")
-            #expect(version == 3)
+            #expect(version == 4)
         }
 
         let reopened = try DiskBroker(path: location.path)
@@ -89,7 +89,7 @@ struct SchemaVersionTests {
         #expect(await broker.hasVolume(root: root))
     }
 
-    @Test func equivalentWhitespaceV3MetadataSchemaReopens() throws {
+    @Test func equivalentWhitespaceV4MetadataSchemaReopens() throws {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         _ = try DiskBroker(path: location.path)
@@ -97,7 +97,7 @@ struct SchemaVersionTests {
             try execute(db, "DROP TABLE volume_metadata")
             try execute(db, """
                 CREATE TABLE volume_metadata
-                (root TEXT PRIMARY KEY, entry_count INTEGER NOT NULL
+                (root BLOB PRIMARY KEY, entry_count INTEGER NOT NULL
                 CHECK (typeof(entry_count) = 'integer'   AND entry_count > 0))
                 WITHOUT   ROWID
                 """)
@@ -196,7 +196,7 @@ struct SchemaVersionTests {
         #expect(brokers.count == 16)
         try withDatabase(at: location.path) { db in
             let version = try scalar(db, "PRAGMA user_version")
-            #expect(version == 3)
+            #expect(version == 4)
         }
     }
 
@@ -227,7 +227,7 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("nonempty v0 database must require migration")
         } catch {
-            #expect(error as? BrokerError == .migrationRequired(found: 0, required: 3))
+            #expect(error as? BrokerError == .migrationRequired(found: 0, required: 4))
         }
 
         try withDatabase(at: location.path) { db in
@@ -261,7 +261,7 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("v1 schema must fail closed")
         } catch {
-            #expect(error as? BrokerError == .migrationRequired(found: 1, required: 3))
+            #expect(error as? BrokerError == .migrationRequired(found: 1, required: 4))
         }
         try withDatabase(at: location.path) { db in
             let version = try scalar(db, "PRAGMA user_version")
@@ -306,7 +306,7 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("v2 schema must fail closed")
         } catch {
-            #expect(error as? BrokerError == .migrationRequired(found: 2, required: 3))
+            #expect(error as? BrokerError == .migrationRequired(found: 2, required: 4))
         }
         #expect(try Data(contentsOf: URL(fileURLWithPath: location.path)) == before)
         try withDatabase(at: location.path) { db throws in
@@ -317,7 +317,45 @@ struct SchemaVersionTests {
         }
     }
 
-    /// v3's b-trees: `volume_metadata` and `counted_markers` are stored in
+    /// v3 keyed every CID by its text. It is not migrated: the store is
+    /// rebuilt from a clean path.
+    @Test func v3StoreIsRejectedWithoutMutation() throws {
+        let location = try temporaryDatabase()
+        defer { try? FileManager.default.removeItem(at: location.directory) }
+        try withDatabase(at: location.path) { db in
+            try execute(db, """
+                CREATE TABLE cas_data (cid TEXT PRIMARY KEY, data BLOB NOT NULL);
+                CREATE TABLE volume_metadata (
+                    root TEXT PRIMARY KEY,
+                    entry_count INTEGER NOT NULL
+                        CHECK (typeof(entry_count) = 'integer' AND entry_count > 0)
+                ) WITHOUT ROWID;
+                CREATE TABLE volume_entries (
+                    root TEXT NOT NULL REFERENCES volume_metadata(root) ON DELETE CASCADE,
+                    cid TEXT NOT NULL REFERENCES cas_data(cid),
+                    PRIMARY KEY (root, cid)
+                );
+                CREATE TABLE retained_roots (scope TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (scope, root));
+                CREATE INDEX idx_ve_cid ON volume_entries(cid);
+                CREATE INDEX idx_retained_roots_root ON retained_roots(root);
+                INSERT INTO cas_data(cid, data) VALUES('v3-root', X'CAFE');
+                INSERT INTO volume_metadata(root, entry_count) VALUES('v3-root', 1);
+                INSERT INTO volume_entries(root, cid) VALUES('v3-root', 'v3-root');
+                PRAGMA user_version=3;
+                """)
+        }
+        let before = try Data(contentsOf: URL(fileURLWithPath: location.path))
+
+        do {
+            _ = try DiskBroker(path: location.path)
+            Issue.record("v3 schema must fail closed")
+        } catch {
+            #expect(error as? BrokerError == .migrationRequired(found: 3, required: 4))
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: location.path)) == before)
+    }
+
+    /// v4's b-trees: `volume_metadata` and `counted_markers` are stored in
     /// their keys, and `volume_entries` has no second index by root.
     @Test func freshSchemaHasTheBTreesItsLookupsNeed() throws {
         let location = try temporaryDatabase()
@@ -431,7 +469,7 @@ struct SchemaVersionTests {
             try execute(db, "CREATE TABLE counted_markers (scope TEXT PRIMARY KEY, marker TEXT NOT NULL)")
         }
 
-        #expect(throws: BrokerError.invalidSchema(version: 3)) {
+        #expect(throws: BrokerError.invalidSchema(version: 4)) {
             _ = try DiskBroker(path: location.path)
         }
     }
@@ -440,39 +478,39 @@ struct SchemaVersionTests {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         try withDatabase(at: location.path) { db in
-            try execute(db, "PRAGMA user_version=4")
+            try execute(db, "PRAGMA user_version=5")
         }
 
         do {
             _ = try DiskBroker(path: location.path)
             Issue.record("future schema must fail closed")
         } catch {
-            #expect(error as? BrokerError == .migrationRequired(found: 4, required: 3))
+            #expect(error as? BrokerError == .migrationRequired(found: 5, required: 4))
         }
         try withDatabase(at: location.path) { db in
             let version = try scalar(db, "PRAGMA user_version")
             let brokerTables = try scalar(db, "SELECT COUNT(*) FROM sqlite_schema WHERE name='cas_data'")
-            #expect(version == 4)
+            #expect(version == 5)
             #expect(brokerTables == 0)
         }
     }
 
-    @Test func stampedV3WithoutV3SchemaIsRejected() throws {
+    @Test func stampedV4WithoutV4SchemaIsRejected() throws {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         try withDatabase(at: location.path) { db in
-            try execute(db, "PRAGMA user_version=3")
+            try execute(db, "PRAGMA user_version=4")
         }
 
         do {
             _ = try DiskBroker(path: location.path)
             Issue.record("schema stamp without schema must fail closed")
         } catch {
-            #expect(error as? BrokerError == .invalidSchema(version: 3))
+            #expect(error as? BrokerError == .invalidSchema(version: 4))
         }
     }
 
-    @Test func behaviorChangingV3SchemaIsRejected() throws {
+    @Test func behaviorChangingV4SchemaIsRejected() throws {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         do { _ = try DiskBroker(path: location.path) }
@@ -480,7 +518,7 @@ struct SchemaVersionTests {
             try execute(db, "DROP TABLE volume_metadata")
             try execute(db, """
                 CREATE TABLE volume_metadata (
-                    root TEXT PRIMARY KEY,
+                    root BLOB PRIMARY KEY,
                     entry_count INTEGER NOT NULL CHECK (entry_count > 0)
                 )
                 """)
@@ -488,9 +526,9 @@ struct SchemaVersionTests {
 
         do {
             _ = try DiskBroker(path: location.path)
-            Issue.record("behavior-changing v3 schema must fail closed")
+            Issue.record("behavior-changing v4 schema must fail closed")
         } catch {
-            #expect(error as? BrokerError == .invalidSchema(version: 3))
+            #expect(error as? BrokerError == .invalidSchema(version: 4))
         }
     }
 
@@ -506,7 +544,7 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("missing canonical index must fail closed")
         } catch {
-            #expect(error as? BrokerError == .invalidSchema(version: 3))
+            #expect(error as? BrokerError == .invalidSchema(version: 4))
         }
     }
 
@@ -522,11 +560,11 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("behavior-changing index must fail closed")
         } catch {
-            #expect(error as? BrokerError == .invalidSchema(version: 3))
+            #expect(error as? BrokerError == .invalidSchema(version: 4))
         }
     }
 
-    @Test func reopeningV3PreservesExistingTables() throws {
+    @Test func reopeningV4PreservesExistingTables() throws {
         let location = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: location.directory) }
         _ = try DiskBroker(path: location.path)
@@ -559,7 +597,7 @@ struct SchemaVersionTests {
             _ = try DiskBroker(path: location.path)
             Issue.record("incoming foreign keys must not attach behavior to owned tables")
         } catch {
-            #expect(error as? BrokerError == .invalidSchema(version: 3))
+            #expect(error as? BrokerError == .invalidSchema(version: 4))
         }
     }
 }
